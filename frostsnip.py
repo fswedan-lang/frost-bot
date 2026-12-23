@@ -35,7 +35,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         card = (
             "Frost PRO | XAUUSD\n"
             "النوع: شراء / بيع (موافقة يدوية)\n"
-            "TP: واحد | SL: واحد"
+            "\u200eTP: 1 | SL: 1"
         )
         keyboard = InlineKeyboardMarkup([
             [
