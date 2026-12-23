@@ -1,19 +1,66 @@
 import asyncio
 import os
 import threading
-from flask import Flask
+import requests
+from flask import Flask, request, jsonify
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "6397207185"))
 CHANNEL_ID = int(os.environ.get("CHANNEL_ID", "-1004339321608"))
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
 app = Flask(__name__)
+
+def build_signal_card(symbol: str, side: str, entry: str, tp: str, sl: str, tf: str = "") -> str:
+    header = f"Frost PRO | {symbol}" + (f" ({tf})" if tf else "")
+    return (
+        f"{header}\n"
+        f"النوع: {side}\n"
+        f"الدخول: {entry}\n"
+        f"\u200eTP: {tp} | SL: {sl}"
+    )
+
+def send_telegram_approval(text: str) -> None:
+    if not BOT_TOKEN:
+        return
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": ADMIN_CHAT_ID,
+        "text": text,
+        "reply_markup": {
+            "inline_keyboard": [
+                [
+                    {"text": "اعتماد ونشر", "callback_data": "approve_signal"},
+                    {"text": "رفض", "callback_data": "reject_signal"},
+                ]
+            ]
+        },
+    }
+    requests.post(url, json=payload, timeout=10)
 
 @app.route("/")
 def health():
     return "Frost PRO bot is running", 200
+
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    data = request.get_json(silent=True) or {}
+
+    if WEBHOOK_SECRET and data.get("secret") != WEBHOOK_SECRET:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+
+    symbol = str(data.get("symbol", "XAUUSD")).strip()
+    side = str(data.get("side", "شراء / بيع")).strip()
+    entry = str(data.get("entry", "السوق")).strip()
+    tp = str(data.get("tp", "1")).strip()
+    sl = str(data.get("sl", "1")).strip()
+    tf = str(data.get("tf", "")).strip()
+
+    card = build_signal_card(symbol=symbol, side=side, entry=entry, tp=tp, sl=sl, tf=tf)
+    send_telegram_approval(card)
+    return jsonify({"ok": True}), 200
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
@@ -32,10 +79,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if query.data == "send_test":
-        card = (
-            "Frost PRO | XAUUSD\n"
-            "النوع: شراء / بيع (موافقة يدوية)\n"
-            "\u200eTP: 1 | SL: 1"
+        card = build_signal_card(
+            symbol="XAUUSD",
+            side="شراء / بيع (موافقة يدوية)",
+            entry="تجريبي",
+            tp="1",
+            sl="1",
         )
         keyboard = InlineKeyboardMarkup([
             [
