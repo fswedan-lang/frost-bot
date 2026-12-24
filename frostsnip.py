@@ -10,12 +10,24 @@ logger = logging.getLogger("frostsnip")
 
 app = Flask(__name__)
 
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-ADMIN_CHAT_ID = os.environ["ADMIN_CHAT_ID"]
-PUBLIC_CHANNEL = os.environ.get("PUBLIC_CHANNEL_ID") or os.environ["CHANNEL_ID"]
+BOT_TOKEN = (
+    os.environ.get("TELEGRAM_BOT_TOKEN")
+    or os.environ.get("BOT_TOKEN")
+    or ""
+)
+ADMIN_CHAT_ID = (
+    os.environ.get("ADMIN_CHAT_ID")
+    or os.environ.get("CHAT_ID")
+    or ""
+)
+PUBLIC_CHANNEL = (
+    os.environ.get("PUBLIC_CHANNEL_ID")
+    or os.environ.get("CHANNEL_ID")
+    or ""
+)
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
-TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
+TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}" if BOT_TOKEN else ""
 STATE_FILE = os.environ.get("TRADES_STATE_FILE", "active_trades.json")
 
 
@@ -43,6 +55,9 @@ ACTIVE_TRADES = load_trades()
 
 
 def tg_post(method: str, payload: dict):
+    if not TELEGRAM_API:
+        logger.error("Missing BOT_TOKEN / TELEGRAM_BOT_TOKEN in environment")
+        return {"ok": False, "error": "missing_bot_token"}
     try:
         resp = requests.post(f"{TELEGRAM_API}/{method}", json=payload, timeout=15)
         return resp.json()
@@ -61,6 +76,9 @@ def health():
     return jsonify({
         "status": "ok",
         "service": "frostsnip",
+        "bot_token_configured": bool(BOT_TOKEN),
+        "admin_chat_configured": bool(ADMIN_CHAT_ID),
+        "channel_configured": bool(PUBLIC_CHANNEL),
         "active_trades": len(ACTIVE_TRADES),
     })
 
@@ -98,7 +116,8 @@ def webhook():
                 f"• الاتجاه: {trade['side']}\n"
                 f"• الدخول: {trade['entry']}"
             )
-            tg_post("sendMessage", {"chat_id": PUBLIC_CHANNEL, "text": msg})
+            if PUBLIC_CHANNEL:
+                tg_post("sendMessage", {"chat_id": PUBLIC_CHANNEL, "text": msg})
         elif event in ("TP", "SL", "CLOSE"):
             icon = "✅ ضرب الهدف (TP)" if event == "TP" else "❌ ضرب الوقف (SL)"
             msg = (
@@ -107,7 +126,8 @@ def webhook():
                 f"• الاتجاه: {trade['side']}\n"
                 f"• الدخول: {trade['entry']} | TP: {trade['tp']} | SL: {trade['sl']}"
             )
-            tg_post("sendMessage", {"chat_id": PUBLIC_CHANNEL, "text": msg})
+            if PUBLIC_CHANNEL:
+                tg_post("sendMessage", {"chat_id": PUBLIC_CHANNEL, "text": msg})
             ACTIVE_TRADES.pop(trade_id, None)
             save_trades(ACTIVE_TRADES)
 
@@ -144,11 +164,12 @@ def webhook():
         ]]
     }
 
-    tg_post("sendMessage", {
-        "chat_id": ADMIN_CHAT_ID,
-        "text": admin_text,
-        "reply_markup": keyboard,
-    })
+    if ADMIN_CHAT_ID:
+        tg_post("sendMessage", {
+            "chat_id": ADMIN_CHAT_ID,
+            "text": admin_text,
+            "reply_markup": keyboard,
+        })
     return jsonify({"ok": True, "queued": trade_id})
 
 
@@ -181,7 +202,8 @@ def telegram_updates():
             f"• الهدف (TP): {trade['tp']} (RR 1:{trade['rr']})\n"
             f"• إدارة المخاطر: تعزيز تدريجي بحذر ونقل الوقف للتعادل عند التقدم."
         )
-        tg_post("sendMessage", {"chat_id": PUBLIC_CHANNEL, "text": pub_text})
+        if PUBLIC_CHANNEL:
+            tg_post("sendMessage", {"chat_id": PUBLIC_CHANNEL, "text": pub_text})
         tg_post("editMessageText", {
             "chat_id": chat_id,
             "message_id": message_id,
