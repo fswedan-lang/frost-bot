@@ -1,215 +1,207 @@
 import os
 import json
+import hashlib
 import logging
-from flask import Flask, request, jsonify
 import requests
+from flask import Flask, request, jsonify
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("frostsnip")
 
 app = Flask(__name__)
 
-# الإعدادات الأساسية
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "6397207185"))
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "-1004339321608")
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+ADMIN_CHAT_ID = os.environ["ADMIN_CHAT_ID"]
+PUBLIC_CHANNEL = os.environ.get("PUBLIC_CHANNEL_ID") or os.environ["CHANNEL_ID"]
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
 TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-
-# ذاكرة مؤقتة لحفظ الصفقات المنشورة عشان نرد عليها لما تضرب هدف أو ستوب
-# الشكل: { "signal_id": { "text": "...", "channel_msg_id": 123 } }
-PENDING_SIGNALS = {}
-ACTIVE_TRADES = {}
-LAST_CHANNEL_MSG_ID = None
+STATE_FILE = os.environ.get("TRADES_STATE_FILE", "active_trades.json")
 
 
-def send_telegram(method, payload):
-    url = f"{TELEGRAM_API}/{method}"
+def load_trades() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception as e:
+            logger.warning(f"Failed to load state: {e}")
+            return {}
+    return {}
+
+
+def save_trades(trades: dict):
     try:
-        r = requests.post(url, json=payload, timeout=15)
-        return r.json()
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(trades, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.warning(f"Failed to save state: {e}")
+
+
+ACTIVE_TRADES = load_trades()
+
+
+def tg_post(method: str, payload: dict):
+    try:
+        resp = requests.post(f"{TELEGRAM_API}/{method}", json=payload, timeout=15)
+        return resp.json()
     except Exception as e:
         logger.error(f"Telegram API error ({method}): {e}")
-        return None
+        return {"ok": False, "error": str(e)}
 
 
-def format_signal_card(data):
-    symbol = data.get("symbol", "XAUUSD")
-    tf = data.get("tf", "1")
-    raw_side = str(data.get("side", "")).upper().strip()
-
-    if "BUY" in raw_side or "شراء" in raw_side or "LONG" in raw_side:
-        side_text = "🟢 شراء (BUY)"
-    elif "SELL" in raw_side or "بيع" in raw_side or "SHORT" in raw_side:
-        side_text = "🔴 بيع (SELL)"
-    else:
-        side_text = f"⚪ {data.get('side', 'غير محدد')}"
-
-    entry = data.get("entry", "السوق")
-    tp = data.get("tp", "غير محدد")
-    sl = data.get("sl", "غير محدد")
-
-    text = (
-        f"⚡ **Frost PRO | {symbol} ({tf}m)**\n"
-        f"النوع: **{side_text}**\n"
-        f"الدخول: `{entry}`\n"
-        f"🎯 TP: `{tp}` | 🛑 SL: `{sl}`"
-    )
-    return text
+def make_trade_id(data: dict) -> str:
+    base = f"{data.get('symbol','XAUUSD')}|{data.get('tf','1')}|{data.get('side','BUY')}|{data.get('entry',0)}"
+    return hashlib.sha1(base.encode("utf-8")).hexdigest()[:12]
 
 
-@app.route("/", methods=["GET"])
-def home():
-    return "Frost PRO Bot is running!", 200
+@app.get("/")
+def health():
+    return jsonify({
+        "status": "ok",
+        "service": "frostsnip",
+        "active_trades": len(ACTIVE_TRADES),
+    })
 
 
-@app.route("/webhook", methods=["POST"])
+@app.post("/webhook")
 def webhook():
-    global LAST_CHANNEL_MSG_ID
-    data = request.get_json(silent=True)
-    if not data:
-        return jsonify({"ok": False, "error": "Invalid JSON"}), 400
+    if WEBHOOK_SECRET:
+        token = request.headers.get("X-Webhook-Secret") or request.args.get("secret", "")
+        if token != WEBHOOK_SECRET:
+            return jsonify({"ok": False, "error": "unauthorized"}), 401
 
-    logger.info(f"Received webhook: {data}")
+    raw = request.get_json(silent=True)
+    if not raw:
+        text = request.data.decode("utf-8", errors="ignore").strip()
+        try:
+            raw = json.loads(text)
+        except Exception:
+            return jsonify({"ok": False, "error": "invalid_payload"}), 400
 
-    # 1) فحص إذا كان الويب هوك عبارة عن تحديث نتيجة صفقة (هدف أو ستوب)
-    status = str(data.get("status", "")).upper().strip()
-    if status in ["TP_HIT", "SL_HIT"]:
-        symbol = data.get("symbol", "XAUUSD")
-        price = data.get("price", data.get("entry", ""))
-        result_text = (
-            f"✅ **تم ضرب الهدف (TP HIT) | {symbol}**\nالسعر: `{price}`"
-            if status == "TP_HIT"
-            else f"❌ **تم ضرب وقف الخسارة (SL HIT) | {symbol}**\nالسعر: `{price}`"
-        )
-        payload = {
-            "chat_id": CHANNEL_ID,
-            "text": result_text,
-            "parse_mode": "Markdown"
-        }
-        if LAST_CHANNEL_MSG_ID:
-            payload["reply_to_message_id"] = LAST_CHANNEL_MSG_ID
+    event = str(raw.get("event", "RADAR")).upper()
+    trade_id = str(raw.get("trade_id") or make_trade_id(raw))[:16]
 
-        send_telegram("sendMessage", payload)
-        # إشعار لك على الخاص أيضاً
-        send_telegram("sendMessage", {
-            "chat_id": ADMIN_CHAT_ID,
-            "text": f"تحديث للقناة:\n{result_text}",
-            "parse_mode": "Markdown"
-        })
-        return jsonify({"ok": True, "type": "status_update"}), 200
+    # أحداث تتبع دورة حياة الصفقة: BE / TP / SL / CLOSE
+    if event in ("BE", "TP", "SL", "CLOSE"):
+        trade = ACTIVE_TRADES.get(trade_id)
+        if not trade:
+            return jsonify({"ok": False, "error": "trade_not_found", "trade_id": trade_id}), 404
 
-    # 2) إشارة صفقة جديدة
-    card_text = format_signal_card(data)
-    sig_id = str(len(PENDING_SIGNALS) + 1)
-    PENDING_SIGNALS[sig_id] = card_text
+        if event == "BE":
+            trade["status"] = "BREAKEVEN"
+            save_trades(ACTIVE_TRADES)
+            msg = (
+                f"🛡️ تأمين الصفقة على نقطة الدخول (BE)\n"
+                f"• الزوج: {trade['symbol']} ({trade['tf']})\n"
+                f"• الاتجاه: {trade['side']}\n"
+                f"• الدخول: {trade['entry']}"
+            )
+            tg_post("sendMessage", {"chat_id": PUBLIC_CHANNEL, "text": msg})
+        elif event in ("TP", "SL", "CLOSE"):
+            icon = "✅ ضرب الهدف (TP)" if event == "TP" else "❌ ضرب الوقف (SL)"
+            msg = (
+                f"{icon}\n"
+                f"• الزوج: {trade['symbol']} ({trade['tf']})\n"
+                f"• الاتجاه: {trade['side']}\n"
+                f"• الدخول: {trade['entry']} | TP: {trade['tp']} | SL: {trade['sl']}"
+            )
+            tg_post("sendMessage", {"chat_id": PUBLIC_CHANNEL, "text": msg})
+            ACTIVE_TRADES.pop(trade_id, None)
+            save_trades(ACTIVE_TRADES)
+
+        return jsonify({"ok": True, "event": event, "trade_id": trade_id})
+
+    # إشارة جديدة: إرسال للمراجعة اليدوية مع أزرار اعتماد ورفض
+    ACTIVE_TRADES[trade_id] = {
+        "symbol": raw.get("symbol", "XAUUSD"),
+        "tf": str(raw.get("tf", "1")),
+        "side": str(raw.get("side", "BUY")).upper(),
+        "entry": raw.get("entry"),
+        "sl": raw.get("sl"),
+        "tp": raw.get("tp"),
+        "rr": raw.get("rr", 2.0),
+        "event": event,
+        "status": "PENDING",
+    }
+    save_trades(ACTIVE_TRADES)
+
+    admin_text = (
+        f"⚡ إشارة Frost PRO بانتظار الاعتماد\n"
+        f"• المعرف: {trade_id}\n"
+        f"• النوع: {event} | الاتجاه: {raw.get('side')}\n"
+        f"• الزوج/الفريم: {raw.get('symbol')} ({raw.get('tf')})\n"
+        f"• Entry: {raw.get('entry')} | SL: {raw.get('sl')} | TP: {raw.get('tp')} (RR 1:{raw.get('rr')})\n"
+        f"• الاتجاه/MTF: ST={raw.get('st')} | {raw.get('mtf')} | MS={raw.get('ms_bias')}\n"
+        f"• FVG/سحب: {raw.get('fvg')} | {raw.get('sweeps')} | {raw.get('macro')}"
+    )
 
     keyboard = {
-        "inline_keyboard": [
-            [
-                {"text": "✅ اعتماد ونشر", "callback_data": f"approve:{sig_id}"},
-                {"text": "❌ رفض", "callback_data": f"reject:{sig_id}"}
-            ]
-        ]
+        "inline_keyboard": [[
+            {"text": "اعتماد ونشر", "callback_data": f"approve:{trade_id}"},
+            {"text": "رفض", "callback_data": f"reject:{trade_id}"},
+        ]]
     }
 
-    send_telegram("sendMessage", {
+    tg_post("sendMessage", {
         "chat_id": ADMIN_CHAT_ID,
-        "text": card_text,
-        "parse_mode": "Markdown",
-        "reply_markup": keyboard
+        "text": admin_text,
+        "reply_markup": keyboard,
     })
-    return jsonify({"ok": True, "signal_id": sig_id}), 200
+    return jsonify({"ok": True, "queued": trade_id})
 
 
-@app.route("/telegram", methods=["POST"])
-def telegram_update():
-    global LAST_CHANNEL_MSG_ID
-    update = request.get_json(silent=True) or {}
+@app.post("/telegram")
+def telegram_updates():
+    upd = request.get_json(silent=True) or {}
+    cq = upd.get("callback_query")
+    if not cq:
+        return jsonify({"ok": True})
 
-    # التعامل مع الضغط على الأزرار (اعتماد ونشر / رفض / نتيجة الصفقة)
-    if "callback_query" in update:
-        cq = update["callback_query"]
-        cq_id = cq["id"]
-        data = cq.get("data", "")
-        msg = cq.get("message", {})
-        chat_id = msg.get("chat", {}).get("id")
-        msg_id = msg.get("message_id")
+    cq_id = cq["id"]
+    data = cq.get("data", "")
+    msg = cq.get("message", {})
+    chat_id = msg.get("chat", {}).get("id")
+    message_id = msg.get("message_id")
 
-        if data.startswith("approve:"):
-            sig_id = data.split(":")[1]
-            text = PENDING_SIGNALS.get(sig_id, msg.get("text", ""))
-            res = send_telegram("sendMessage", {
-                "chat_id": CHANNEL_ID,
-                "text": text,
-                "parse_mode": "Markdown"
-            })
-            if res and res.get("ok"):
-                ch_msg_id = res["result"]["message_id"]
-                LAST_CHANNEL_MSG_ID = ch_msg_id
-                ACTIVE_TRADES[str(ch_msg_id)] = text
+    if data.startswith("approve:"):
+        trade_id = data.split(":", 1)[1]
+        trade = ACTIVE_TRADES.get(trade_id)
+        if not trade:
+            tg_post("answerCallbackQuery", {"callback_query_id": cq_id, "text": "الصفقة غير موجودة أو أُغلقت"})
+            return jsonify({"ok": True})
 
-                # تحديث رسالة الأدمن مع أزرار سريعة لتحديث النتيجة يدوياً إذا حبيت
-                result_kb = {
-                    "inline_keyboard": [
-                        [
-                            {"text": "🎯 جابت هدف", "callback_data": f"res_tp:{ch_msg_id}"},
-                            {"text": "🛑 ضربت ستوب", "callback_data": f"res_sl:{ch_msg_id}"}
-                        ]
-                    ]
-                }
-                send_telegram("editMessageText", {
-                    "chat_id": chat_id,
-                    "message_id": msg_id,
-                    "text": f"✅ **تم النشر على القناة:**\n\n{text}",
-                    "parse_mode": "Markdown",
-                    "reply_markup": result_kb
-                })
-            send_telegram("answerCallbackQuery", {"callback_query_id": cq_id, "text": "تم النشر!"})
+        trade["status"] = "ACTIVE"
+        save_trades(ACTIVE_TRADES)
+        pub_text = (
+            f"📌 صفقة {trade['symbol']} ({trade['tf']}) — {trade['side']}\n"
+            f"• الدخول: {trade['entry']}\n"
+            f"• وقف الخسارة (SL): {trade['sl']}\n"
+            f"• الهدف (TP): {trade['tp']} (RR 1:{trade['rr']})\n"
+            f"• إدارة المخاطر: تعزيز تدريجي بحذر ونقل الوقف للتعادل عند التقدم."
+        )
+        tg_post("sendMessage", {"chat_id": PUBLIC_CHANNEL, "text": pub_text})
+        tg_post("editMessageText", {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": msg.get("text", "") + "\n\n✅ تم الاعتماد والنشر.",
+        })
+        tg_post("answerCallbackQuery", {"callback_query_id": cq_id, "text": "تم النشر"})
 
-        elif data.startswith("reject:"):
-            send_telegram("editMessageText", {
-                "chat_id": chat_id,
-                "message_id": msg_id,
-                "text": "❌ **تم رفض الإشارة.**",
-                "parse_mode": "Markdown"
-            })
-            send_telegram("answerCallbackQuery", {"callback_query_id": cq_id, "text": "تم الرفض"})
+    elif data.startswith("reject:"):
+        trade_id = data.split(":", 1)[1]
+        ACTIVE_TRADES.pop(trade_id, None)
+        save_trades(ACTIVE_TRADES)
+        tg_post("editMessageText", {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": msg.get("text", "") + "\n\n⛔ تم الرفض.",
+        })
+        tg_post("answerCallbackQuery", {"callback_query_id": cq_id, "text": "تم الرفض"})
 
-        elif data.startswith("res_tp:") or data.startswith("res_sl:"):
-            ch_msg_id = int(data.split(":")[1])
-            is_tp = data.startswith("res_tp:")
-            reply_text = "✅ **تم ضرب الهدف (TP HIT) بنجاح!**" if is_tp else "❌ **تم ضرب وقف الخسارة (SL HIT).**"
-            send_telegram("sendMessage", {
-                "chat_id": CHANNEL_ID,
-                "text": reply_text,
-                "parse_mode": "Markdown",
-                "reply_to_message_id": ch_msg_id
-            })
-            send_telegram("editMessageReplyMarkup", {
-                "chat_id": chat_id,
-                "message_id": msg_id,
-                "reply_markup": {"inline_keyboard": []}
-            })
-            send_telegram("answerCallbackQuery", {"callback_query_id": cq_id, "text": "تم تحديث النتيجة في القناة"})
-
-        return jsonify({"ok": True}), 200
-
-    # أوامر أساسية مثل /start
-    if "message" in update:
-        msg = update["message"]
-        chat_id = msg.get("chat", {}).get("id")
-        text = msg.get("text", "")
-        if text.startswith("/start"):
-            send_telegram("sendMessage", {
-                "chat_id": chat_id,
-                "text": "أهلاً فراس! بوت **Frost PRO** جاهز لاستقبال إشارات XAUUSD (شراء/بيع + TP/SL + تحديث النتائج).",
-                "parse_mode": "Markdown"
-            })
-
-    return jsonify({"ok": True}), 200
+    return jsonify({"ok": True})
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
